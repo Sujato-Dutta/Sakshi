@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.venv_cpu/
+.venv_data/
+.cache/
+.tools/
+logs/
+results/checkpoints/
+*.tar.gz
+*.zip

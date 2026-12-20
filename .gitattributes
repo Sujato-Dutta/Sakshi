@@ -1,0 +1,30 @@
+* text=auto
+*.py text eol=lf
+*.sbatch text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.psv text eol=lf
+*.out text eol=lf
+*.err text eol=lf
+*.txt text eol=lf
+*.svg text eol=lf
+*.pdf binary
+*.png binary
+*.zip binary
+*.gz binary
+# Preserve the original failure-metadata bytes already registered by SHA256.
+results/raw/operator_length_failure_29433.json binary
+# Raw telemetry is referenced by byte hashes; preserve it verbatim in Git.
+results/raw/** -text
+# Preserve byte hashes of the original Windows transport-failure transcripts.
+docs/evidence/transport_failure_35842_* -text
+# Preserve the original interrupted-controller and failed-resume transcripts.
+docs/evidence/controller_interruption_35913_* -text
+# The prospective scheduling admission is already referenced by its exact bytes.
+docs/stage8a_parallel_execution_35704.json -text
+docs/evidence/parallel_handoff_35704_* -text
+docs/evidence/audit_ssh_stderr_35704.* -text
+docs/evidence/stage8a_accounting_snapshot_after_36109.* -text
+docs/evidence/stage8b_reference_audit_deployment_collision_36288.* binary
+docs/evidence/original_text_sequence_deployment_collision_36307.* binary
