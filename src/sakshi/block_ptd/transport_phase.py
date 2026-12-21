@@ -17,7 +17,7 @@ Exact associative segment summary (closed 5-tuple semigroup):
       pi_21[i] = pi_1[j]
       a_21[i]  = a_2[i] * a_1[j]
       b_21[i]  = a_2[i] * b_1[j] + b_2[i]
-      L_tilde  = (L_2[i] - b_1[j]) / a_1[j]   (exact +/-inf limit when a_1[j] == 0)
+      L_tilde  = (L_2[i] - b_1[j]) / a_1[j]   (constant-map +/-inf sentinels when a_1[j] == 0)
       H_tilde  = (H_2[i] - b_1[j]) / a_1[j]
       L_21[i]  = clamp(L_1[j], min=L_tilde, max=H_tilde)
       H_21[i]  = clamp(H_1[j], min=L_tilde, max=H_tilde)
@@ -34,8 +34,7 @@ Subdivision timing-consistency note:
 """
 from __future__ import annotations
 
-import math
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import torch
 from torch import nn
@@ -50,10 +49,7 @@ def _pullback_threshold(thresh: torch.Tensor, b1: torch.Tensor, a1: torch.Tensor
     pos_zero = a1 > 0.0
     safe_a = torch.where(pos_zero, a1, torch.ones_like(a1))
     quot = diff / safe_a
-    # When a1 == 0: if b1 > thresh (diff < 0), e_1 > thresh for all x => -inf;
-    # if b1 == thresh (diff == 0): +inf (for strict >=? Note H checks >=, L checks >=;
-    # for L: b1 >= thresh => -inf, else +inf. Here handle diff <= 0 as -inf, diff > 0 as +inf safely
-    # matching the rare exact-zero measure boundary).
+    # A constant map satisfies the inclusive threshold everywhere iff b1 >= thresh.
     lim = torch.where(diff > 0.0, torch.full_like(diff, float("inf")), torch.full_like(diff, float("-inf")))
     # Preserve +/-inf thresh directly when a1 > 0.
     is_inf = torch.isinf(thresh)
@@ -186,6 +182,8 @@ def serial_tpm_reference(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact sequential dual-state TPM reference execution."""
     _, length, _ = pi.shape
+    if not length:
+        return a, b
     e = e0.clone()
     m = m0.clone()
     es, ms = [], []
@@ -210,7 +208,7 @@ def _make_fixed_perm_bank(d_model: int, n_perms: int = 8) -> torch.Tensor:
     idx = list(range(d_model))
     perms.append(idx)  # 0: identity
     if d_model >= 2:
-        perms.append([(i ^ 1) for i in idx])  # 1: pairwise swap (0<->1, 2<->3, ...)
+        perms.append([i ^ 1 if (i ^ 1) < d_model else i for i in idx])  # unpaired channel stays fixed
         perms.append([((i - 1) % d_model) for i in idx])  # 2: cyclic right shift
         perms.append([((i + 1) % d_model) for i in idx])  # 3: cyclic left shift
         perms.append([((i + d_model // 2) % d_model) for i in idx])  # 4: half swap
@@ -227,21 +225,28 @@ def _make_fixed_perm_bank(d_model: int, n_perms: int = 8) -> torch.Tensor:
 
 
 def _soft_scan_affine_mat(a_mat: torch.Tensor, b_vec: torch.Tensor, init_vec: torch.Tensor) -> torch.Tensor:
-    """Exact O(log L) associative parallel scan for vector affine recurrence s_t = A_t s_{t-1} + b_t.
+    """Parallel scan for s_t = A_t s_{t-1} + b_t with vector or matrix state.
 
-    a_mat: (B, L, d, d), b_vec: (B, L, d), init_vec: (B, d).
-    Returns s_0, ..., s_{L-1} of shape (B, L, d).
-    Note: used strictly in soft differentiable training; hard eval uses exact O(Ld) 5-tuple semigroup!
+    Matrix state adds a final column dimension to b_vec and init_vec.
     """
+    vector = b_vec.ndim == 3
+    if vector:
+        b_vec, init_vec = b_vec.unsqueeze(-1), init_vec.unsqueeze(-1)
+
+    def result(value):
+        return value.squeeze(-1) if vector else value
+
     batch, length, dim, _ = a_mat.shape
+    if length == 0:
+        return result(b_vec)
     if length == 1:
-        return torch.matmul(a_mat[:, 0], init_vec.unsqueeze(-1)).squeeze(-1).unsqueeze(1) + b_vec
+        return result(torch.matmul(a_mat, init_vec.unsqueeze(1)) + b_vec)
 
     p2 = 1 << (length - 1).bit_length()
     if p2 > length:
         pad_l = p2 - length
         eye = torch.eye(dim, device=a_mat.device, dtype=a_mat.dtype).view(1, 1, dim, dim).expand(batch, pad_l, dim, dim)
-        z = torch.zeros((batch, pad_l, dim), device=b_vec.device, dtype=b_vec.dtype)
+        z = b_vec.new_zeros(batch, pad_l, dim, b_vec.shape[-1])
         aa = torch.cat([a_mat, eye], dim=1)
         bb = torch.cat([b_vec, z], dim=1)
     else:
@@ -256,24 +261,47 @@ def _soft_scan_affine_mat(a_mat: torch.Tensor, b_vec: torch.Tensor, init_vec: to
         b_l, b_r = pb[:, 0::2], pb[:, 1::2]
         # Compose (A_l, b_l) then (A_r, b_r): A_r @ A_l, A_r @ b_l + b_r.
         tree_a.append(torch.matmul(a_r, a_l))
-        tree_b.append(torch.matmul(a_r, b_l.unsqueeze(-1)).squeeze(-1) + b_r)
+        tree_b.append(torch.matmul(a_r, b_l) + b_r)
 
     pref_a = torch.eye(dim, device=a_mat.device, dtype=a_mat.dtype).view(1, 1, dim, dim).expand(batch, 1, dim, dim).clone()
-    pref_b = torch.zeros((batch, 1, dim), device=b_vec.device, dtype=b_vec.dtype)
+    pref_b = b_vec.new_zeros(batch, 1, dim, b_vec.shape[-1])
     for lvl in range(levels - 1, -1, -1):
         al = tree_a[lvl][:, 0::2]
         bl = tree_b[lvl][:, 0::2]
         ra = torch.matmul(al, pref_a)
-        rb = torch.matmul(al, pref_b.unsqueeze(-1)).squeeze(-1) + bl
+        rb = torch.matmul(al, pref_b) + bl
         pref_a = torch.stack([pref_a, ra], dim=2).reshape(batch, -1, dim, dim)
-        pref_b = torch.stack([pref_b, rb], dim=2).reshape(batch, -1, dim)
+        pref_b = torch.stack([pref_b, rb], dim=2).reshape(batch, -1, dim, b_vec.shape[-1])
 
     # Exclusive prefix composed with single step -> inclusive prefix applied to init_vec.
     ex_a = pref_a[:, :length]
     ex_b = pref_b[:, :length]
     in_a = torch.matmul(a_mat, ex_a)
-    in_b = torch.matmul(a_mat, ex_b.unsqueeze(-1)).squeeze(-1) + b_vec
-    return torch.matmul(in_a, init_vec.view(batch, 1, dim, 1)).squeeze(-1) + in_b
+    in_b = torch.matmul(a_mat, ex_b) + b_vec
+    return result(torch.matmul(in_a, init_vec.unsqueeze(1)) + in_b)
+
+
+def diagonal_hard_two_pass(a, b, theta_lo, theta_hi, e0, m0, *, continuous=False):
+    """Compute evidence by affine scan and commitment by the latest threshold write."""
+    entry = blelloch_exclusive_scan_affine(a, b, e0)
+    evidence = a * entry + b
+    positive = evidence >= theta_hi
+    negative = evidence < theta_lo
+    if continuous:
+        in_band = ~(positive | negative)
+        positive = positive | (in_band & (entry >= theta_hi))
+        negative = negative | (in_band & (entry < theta_lo))
+    writes = positive | negative
+    positions = torch.arange(1, evidence.size(1) + 1, device=evidence.device).view(1, -1, 1)
+    last = torch.cummax(torch.where(writes, positions, 0), dim=1).values
+    values = torch.where(positive, 1., -1.).to(evidence.dtype)
+    return evidence, torch.cat((m0.unsqueeze(1), values), dim=1).gather(1, last)
+
+
+class PhaseState(NamedTuple):
+    evidence: torch.Tensor
+    commitment: torch.Tensor
+    conv_cache: torch.Tensor
 
 
 class TransportablePhaseMemoryLayer(nn.Module):
@@ -295,9 +323,13 @@ class TransportablePhaseMemoryLayer(nn.Module):
         *,
         conv_width: int = 4,
         n_perms: int = 8,
+        permutation_bank: torch.Tensor | None = None,
         use_commit: bool = True,
         use_transport: bool = True,
         use_evidence: bool = True,
+        use_hysteresis: bool = True,
+        hard_scan: Literal["five_tuple", "two_pass"] = "five_tuple",
+        continuous_commitment: bool = False,
         dt_input_dim: int = 1,
         dt_mode: Literal["additive", "multiplicative"] = "multiplicative",
         tau_m: float = 0.25,
@@ -308,10 +340,32 @@ class TransportablePhaseMemoryLayer(nn.Module):
         delta_max: float = 1.2,
     ) -> None:
         super().__init__()
+        if d_model < 1 or n_perms < 1:
+            raise ValueError("d_model and n_perms must be positive")
+        if permutation_bank is not None:
+            bank = permutation_bank.to(device="cpu")
+            identity = torch.arange(d_model)
+            if (not use_transport or bank.dtype != torch.long or bank.ndim != 2 or not len(bank)
+                    or bank.shape[1] != d_model or not torch.equal(bank[0], identity)
+                    or not bool((bank.sort(dim=-1).values == identity).all())):
+                raise ValueError("Expected a bijective routing bank starting with identity")
+            n_perms = len(bank)
+        else:
+            bank = None
+        if hard_scan not in ("five_tuple", "two_pass") or (use_transport and hard_scan == "two_pass"):
+            raise ValueError("two_pass requires diagonal memory")
+        if dt_mode not in ("additive", "multiplicative") or not 0 <= delta_min <= delta_max or lambda_max < 0:
+            raise ValueError("Invalid clock mode, rate or threshold gap")
+        if continuous_commitment and (not use_commit or not use_hysteresis or not use_evidence
+                                      or hard_scan != "two_pass" or dt_mode != "multiplicative"):
+            raise ValueError("continuous commitment requires diagonal two-pass clocked dual state")
         self.d_model = d_model
         self.use_commit = bool(use_commit)
         self.use_transport = bool(use_transport)
         self.use_evidence = bool(use_evidence)
+        self.use_hysteresis = use_hysteresis
+        self.hard_scan = hard_scan
+        self.continuous_commitment = continuous_commitment
         self.ste_route = bool(ste_route)
         self.dt_mode = dt_mode
         self.tau_m = float(tau_m)
@@ -337,7 +391,7 @@ class TransportablePhaseMemoryLayer(nn.Module):
         # Routing over bank of K_perm bijective permutations (tiny: d * K_perm params!).
         if use_transport:
             self.proj_perm = nn.Linear(d_model, n_perms)
-            self.register_buffer("perm_bank", _make_fixed_perm_bank(d_model, n_perms))
+            self.register_buffer("perm_bank", _make_fixed_perm_bank(d_model, n_perms) if bank is None else bank.clone())
             # Build (K, d, d) permutation matrices once for fast soft routing.
             p_mats = torch.zeros(n_perms, d_model, d_model, dtype=torch.float32)
             for k in range(n_perms):
@@ -366,7 +420,7 @@ class TransportablePhaseMemoryLayer(nn.Module):
 
     def carried_state_floats(self, seq_len: int) -> int:
         # conv cache + continuous e (d) + committed m (d) = O(d)!
-        return (self.conv.kernel_size - 1 + 2) * self.d_model
+        return (self.conv.kernel_size + 1) * self.d_model
 
     def _controls(
         self,
@@ -374,23 +428,32 @@ class TransportablePhaseMemoryLayer(nn.Module):
         dt_scale: torch.Tensor | None,
         valid_mask: torch.Tensor | None,
         tau_p: float,
+        cache: torch.Tensor | None = None,
+        return_cache: bool = False,
+        route_ids: torch.Tensor | None = None,
     ):
         x_in = x + self.dt_proj(dt_scale) if (self.dt_proj is not None and dt_scale is not None) else x
-        z, _ = self.conv(self.norm(x_in), valid_mask=valid_mask)
+        z, new_cache = self.conv(self.norm(x_in), cache=cache, valid_mask=valid_mask)
         u = torch.tanh(self.proj_u(z))  # [-1, 1]
         lam = self.lambda_max * torch.sigmoid(self.proj_lam(z))  # [0, lambda_max]
         r = torch.sigmoid(self.proj_r(z))
         dt = dt_scale.clamp_min(0.0) if (self.dt_mode == "multiplicative" and dt_scale is not None) else torch.ones_like(u[..., :1])
+        # Keep the clock and evidence arithmetic in FP32 under autocast. Preserve FP64 references.
+        if u.dtype in (torch.float16, torch.bfloat16):
+            u, lam, dt = u.float(), lam.float(), dt.float()
         if self.use_evidence:
-            a = torch.exp(-lam * dt)  # (0, 1] exact continuous-time solution!
+            exponent = -lam * dt
+            a = torch.exp(exponent)
+            b = -torch.expm1(exponent) * u
         else:
-            a = torch.zeros_like(u)   # ablation: NO persistent intermediate evidence!
-        b = (1.0 - a) * u
+            a, b = torch.zeros_like(u), u
 
         # Hysteresis thresholds theta^- < theta^+.
         in_cg = self.thr_in(z)  # (B, L, 2)
         center = 0.5 * torch.tanh(self.thr_center.view(1, 1, -1) + 0.5 * in_cg[..., 0:1])
         gap = self.delta_min + (self.delta_max - self.delta_min) * torch.sigmoid(self.thr_raw_gap.view(1, 1, -1) + in_cg[..., 1:2])
+        if not self.use_hysteresis:
+            gap = torch.zeros_like(gap)
         theta_lo = center - 0.5 * gap
         theta_hi = center + 0.5 * gap
 
@@ -398,10 +461,15 @@ class TransportablePhaseMemoryLayer(nn.Module):
             vm = valid_mask.unsqueeze(-1)
             a = torch.where(vm, a, torch.ones_like(a))
             b = torch.where(vm, b, torch.zeros_like(b))
-            theta_lo = torch.where(vm, theta_lo, torch.full_like(theta_lo, -1e6))
-            theta_hi = torch.where(vm, theta_hi, torch.full_like(theta_hi, 1e6))
+            theta_lo = torch.where(vm, theta_lo, -torch.inf)
+            theta_hi = torch.where(vm, theta_hi, torch.inf)
 
-        if self.use_transport and self.proj_perm is not None:
+        if route_ids is not None:
+            if self.proj_perm is None or route_ids.shape != a.shape[:2] or route_ids.dtype != torch.long:
+                raise ValueError("Explicit route IDs require a transport layer and a long (batch, length) tensor")
+            perm_id = route_ids if valid_mask is None else torch.where(valid_mask, route_ids, 0)
+            p_w = F.one_hot(perm_id, num_classes=self.n_perms).to(a.dtype)
+        elif self.use_transport and self.proj_perm is not None:
             p_logits = self.proj_perm(z)  # (B, L, K)
             # Slot 0 = non-identity routing gate g_t; slots 1..K-1 = non-identity permutation weights.
             # Strictly convex combination over the exact K bijections {I, P_1, ..., P_{K-1}}!
@@ -421,7 +489,24 @@ class TransportablePhaseMemoryLayer(nn.Module):
         else:
             p_w = None
             perm_id = None
-        return u, a, b, r, theta_lo, theta_hi, p_w, perm_id
+        controls = (u, a, b, r, theta_lo, theta_hi, p_w, perm_id)
+        return (controls, new_cache) if return_cache else controls
+
+    def _commitment_weights(self, e_seq, theta_lo, theta_hi, tau, valid_mask):
+        w_pos = torch.sigmoid((e_seq - theta_hi) / tau)
+        if self.use_hysteresis:
+            s_neg = torch.sigmoid((theta_lo - e_seq) / tau)
+            w_neg = (1.0 - w_pos) * s_neg
+            w_hold = (1.0 - w_pos) * (1.0 - s_neg)
+        else:
+            w_neg = 1.0 - w_pos
+            w_hold = torch.zeros_like(w_pos)
+        b_m = w_pos - w_neg
+        if valid_mask is not None:
+            vm = valid_mask.unsqueeze(-1)
+            w_hold = torch.where(vm, w_hold, 1.)
+            b_m = torch.where(vm, b_m, 0.)
+        return w_hold, b_m
 
     def forward(
         self,
@@ -433,48 +518,62 @@ class TransportablePhaseMemoryLayer(nn.Module):
         tau: float | None = None,
         tau_p: float | None = None,
         return_diagnostics: bool = False,
+        state: PhaseState | None = None,
+        return_state: bool = False,
+        route_ids: torch.Tensor | None = None,
         **_,
     ):
+        if mode not in ("soft", "hard"):
+            raise ValueError(f"Unknown phase memory mode: {mode}")
         tau_m_val = self.tau_m if tau is None else float(tau)
         tau_p_val = self.tau_p if tau_p is None else float(tau_p)
         batch, length, dim = x.shape
-        _, a, b, r, theta_lo, theta_hi, p_w, perm_id = self._controls(x, dt_scale, valid_mask, tau_p_val)
+        if not length:
+            raise ValueError("Expected at least one position")
+        if dt_scale is not None and self.dt_mode == "multiplicative" and dt_scale.shape != (batch, length, 1):
+            raise ValueError("Expected one elapsed time per position with shape (batch, length, 1)")
+        controls, cache = self._controls(x, dt_scale, valid_mask, tau_p_val,
+                                         cache=None if state is None else state.conv_cache, return_cache=True,
+                                         route_ids=route_ids)
+        _, a, b, r, theta_lo, theta_hi, p_w, perm_id = controls
 
-        e0 = torch.zeros(batch, dim, device=x.device, dtype=x.dtype)
-        m0 = -torch.ones(batch, dim, device=x.device, dtype=x.dtype)
+        e0 = a.new_zeros(batch, dim) if state is None else state.evidence
+        m0 = -a.new_ones(batch, dim) if state is None else state.commitment
 
         if mode == "hard":
             # Exact O(Ld) work, O(log L) depth 5-tuple semigroup scan!
-            if self.use_transport and perm_id is not None:
-                pi = self.perm_bank[perm_id]  # (B, L, d)
+            if not self.use_transport and self.hard_scan == "two_pass":
+                if self.use_commit:
+                    e_seq, m_seq = diagonal_hard_two_pass(
+                        a, b, theta_lo, theta_hi, e0, m0, continuous=self.continuous_commitment)
+                else:
+                    e_seq = a * blelloch_exclusive_scan_affine(a, b, e0) + b
+                    m_seq = m0.unsqueeze(1).expand_as(e_seq)
             else:
-                pi = torch.arange(dim, device=x.device, dtype=torch.long).view(1, 1, dim).expand(batch, length, dim)
-            if self.use_commit:
+                if perm_id is not None:
+                    pi = self.perm_bank[perm_id]
+                else:
+                    pi = torch.arange(dim, device=x.device).view(1, 1, dim).expand(batch, length, dim)
+                if not self.use_commit:
+                    theta_lo, theta_hi = torch.full_like(a, -torch.inf), torch.full_like(a, torch.inf)
                 step_s = step_to_summary(pi, a, b, theta_lo, theta_hi)
-            else:
-                step_s = step_to_summary(pi, a, b, torch.full_like(theta_lo, -1e9), torch.full_like(theta_hi, 1e9))
-            pref_s = blelloch_inclusive_scan_tpm(step_s)
-            e_seq, m_seq = apply_tpm_summary(pref_s, e0, m0)
+                e_seq, m_seq = apply_tpm_summary(blelloch_inclusive_scan_tpm(step_s), e0, m0)
         else:
             if not self.use_transport:
                 # Exact O(L d) work, O(log L) depth diagonal fast path when P_t = I (zero matrix matmul!).
                 e_prev = blelloch_exclusive_scan_affine(a, b, e0)
                 e_seq = a * e_prev + b
                 if self.use_commit:
-                    w_pos = torch.sigmoid((e_seq - theta_hi) / max(tau_m_val, 1e-4))
-                    s_neg = torch.sigmoid((theta_lo - e_seq) / max(tau_m_val, 1e-4))
-                    w_neg = (1.0 - w_pos) * s_neg
-                    w_hold = (1.0 - w_pos) * (1.0 - s_neg)
-                    if valid_mask is not None:
-                        vm = valid_mask.unsqueeze(-1)
-                        w_pos = torch.where(vm, w_pos, torch.zeros_like(w_pos))
-                        w_neg = torch.where(vm, w_neg, torch.zeros_like(w_neg))
-                        w_hold = torch.where(vm, w_hold, torch.ones_like(w_hold))
-                    b_m = w_pos - w_neg
+                    temperature = max(tau_m_val, 1e-4)
+                    w_hold, b_m = self._commitment_weights(e_seq, theta_lo, theta_hi, temperature, valid_mask)
+                    if self.continuous_commitment:
+                        a_entry, b_entry = self._commitment_weights(e_prev, theta_lo, theta_hi, temperature,
+                                                                     valid_mask)
+                        w_hold, b_m = w_hold * a_entry, w_hold * b_entry + b_m
                     m_prev = blelloch_exclusive_scan_affine(w_hold, b_m, m0)
                     m_seq = w_hold * m_prev + b_m
                 else:
-                    m_seq = torch.zeros_like(e_seq)
+                    m_seq = m0.unsqueeze(1).expand_as(e_seq)
             else:
                 # Exact parallel differentiable two-stage affine matrix scan!
                 if p_w is not None:
@@ -482,8 +581,9 @@ class TransportablePhaseMemoryLayer(nn.Module):
                     if self.ste_route and perm_id is not None:
                         p_hard = F.one_hot(perm_id, num_classes=self.n_perms).to(dtype=p_w.dtype)
                         p_use = p_hard.detach() + (p_w - p_w.detach())
-                    pm = self.perm_mats.to(device=x.device, dtype=x.dtype)
+                    pm = self.perm_mats.to(device=x.device, dtype=p_use.dtype)
                     p_mat = torch.einsum("blk,kij->blij", p_use, pm)
+                    p_mat = p_mat.to(a.dtype)
                     if valid_mask is not None:
                         eye = torch.eye(dim, device=x.device, dtype=x.dtype).view(1, 1, dim, dim)
                         p_mat = torch.where(valid_mask.view(batch, length, 1, 1), p_mat, eye)
@@ -496,17 +596,9 @@ class TransportablePhaseMemoryLayer(nn.Module):
 
                 # Stage 2: smooth hysteretic commitment m_t = (diag(w_hold) P_t) m_{t-1} + (w_pos - w_neg)
                 if self.use_commit:
-                    w_pos = torch.sigmoid((e_seq - theta_hi) / max(tau_m_val, 1e-4))
-                    s_neg = torch.sigmoid((theta_lo - e_seq) / max(tau_m_val, 1e-4))
-                    w_neg = (1.0 - w_pos) * s_neg
-                    w_hold = (1.0 - w_pos) * (1.0 - s_neg)
-                    if valid_mask is not None:
-                        vm = valid_mask.unsqueeze(-1)
-                        w_pos = torch.where(vm, w_pos, torch.zeros_like(w_pos))
-                        w_neg = torch.where(vm, w_neg, torch.zeros_like(w_neg))
-                        w_hold = torch.where(vm, w_hold, torch.ones_like(w_hold))
+                    w_hold, b_m = self._commitment_weights(e_seq, theta_lo, theta_hi, max(tau_m_val, 1e-4),
+                                                           valid_mask)
                     a_m = w_hold.unsqueeze(-1) * p_mat
-                    b_m = w_pos - w_neg
                     m_seq = _soft_scan_affine_mat(a_m, b_m, m0)
                 else:
                     m_seq = torch.zeros_like(e_seq)
@@ -520,9 +612,14 @@ class TransportablePhaseMemoryLayer(nn.Module):
 
         if valid_mask is not None:
             mem = torch.where(valid_mask.unsqueeze(-1), mem, torch.zeros_like(mem))
-        y = x + self.out_proj(r * mem)
+        y = x + self.out_proj(r * mem.to(r.dtype))
         if valid_mask is not None:
             y = torch.where(valid_mask.unsqueeze(-1), y, x)
+
+        if return_state:
+            new_state = PhaseState(e_seq[:, -1].clone(), m_seq[:, -1].clone(), cache.clone())
+            if not return_diagnostics:
+                return y, new_state
 
         if return_diagnostics:
             with torch.no_grad():
@@ -547,5 +644,5 @@ class TransportablePhaseMemoryLayer(nn.Module):
                     "non_id_perm_frac": ni_perm,
                     "read_commit_weight": float(torch.sigmoid(self.read_alpha).mean().item()),
                 }
-            return y, diag
+            return (y, new_state, diag) if return_state else (y, diag)
         return y

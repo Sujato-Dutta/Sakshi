@@ -1,106 +1,135 @@
-# Dual-State Phase Memory (PTD)
+# Dual-State Phase Memory
 
-**Current primary architecture** for Phase Transition Dynamics inside `Sakshi/`. Supersedes explicit-Euler cubic, Adaptive Q4, and sextic PTD variants.
+Diagonal Dual-State PTD and node-wise collective PTD are archived P2 directions. The current P3 experiments place persistent memory in the null space of the active constraints. [P3 method](#p3-null-space-ptd) · [Diagonal implementation](../src/sakshi/block_ptd/transport_phase.py)
 
-## 1. Architecture & Exact 5-Tuple Semigroup
+## Recurrence
 
-Implemented in [transport_phase.py](../src/sakshi/block_ptd/transport_phase.py) (`TransportablePhaseMemoryLayer`).
+Each channel stores evidence $e\in[-1,1]$ and commitment $m\in\{-1,+1\}$. For elapsed time $\Delta t_t$ and drive $u_t$,
 
-Every channel maintains dual state $s_t = (e_t, m_t) \in [-1, 1] \times \{-1, +1\}$:
-- **Continuous evidence** (exact constant-control exponential, zero ODE substeps):
-  $$a_t = \exp(-\lambda_t \Delta t_t), \qquad e_t = a_t \odot \tilde e_t + (1 - a_t) \odot u_t$$
-  with $\lambda_t \in [0, \lambda_{\max}]$, $\Delta t_t \ge 0$, $u_t \in [-1, 1]$.
-- **Discrete hysteretic commitment** ($\theta_t^- < \theta_t^+$):
-  $$m_t = \begin{cases} +1 & e_t \ge \theta_t^+ \\ -1 & e_t < \theta_t^- \\ \tilde m_t & \text{otherwise} \end{cases}$$
-- **Optional permutation transport extension** (`use_transport=True`, experimental):
-  $$\tilde e_t = P_t e_{t-1}, \qquad \tilde m_t = P_t m_{t-1}$$
-  Flagship configuration uses **diagonal (`P_t = I`, `use_transport=False`)**, which exposes an exact `O(L d)` diagonal affine scan (`blelloch_exclusive_scan_affine`) during soft training (matching the dense matrix scan to `1.192e-7`, 1 FP32 ULP) and exact `O(L d)` 5-tuple semigroup evaluation in hard mode.
-- **Dual-state readout:** $y_t = x_t + W_o(r_t \odot (\alpha m_t + (1 - \alpha) e_t))$, with learned per-channel $\alpha = \sigma(\text{read\_alpha})$.
+$$a_t=\exp(-\lambda_t\Delta t_t),\qquad e_t=a_t\tilde e_{t-1}+(1-a_t)u_t.$$
 
-### Associative 5-Tuple Segment Summary
+Commitment becomes $+1$ at $e_t\ge\theta^+_t$, becomes $-1$ at $e_t<\theta^-_t$, and otherwise preserves $\tilde m_{t-1}$. The tilde denotes optional routing of both states by $P_t$ ($P_t=I$ in the diagonal model). The readout mixes the two states through a gated residual projection.
 
-Each segment is represented by $S = (\pi, a, b, L, H)$ per channel $i$:
-- $e_S[i] = a[i] \, e_{\text{in}}[\pi[i]] + b[i]$
-- $m_S[i] = +1$ iff $e_{\text{in}}[\pi[i]] \ge L[i]$ (when $m_{\text{in}} = +1$) or $\ge H[i]$ (when $m_{\text{in}} = -1$), else $-1$.
-- Composition $S_2 \circ S_1$ at $j = \pi_2[i]$: $\pi_{21}[i]=\pi_1[j]$, $a_{21}[i]=a_2[i]a_1[j]$, $b_{21}[i]=a_2[i]b_1[j]+b_2[i]$, $\tilde L_2=(L_2[i]-b_1[j])/a_1[j]$, $\tilde H_2=(H_2[i]-b_1[j])/a_1[j]$, $L_{21}[i]=\mathrm{clamp}(L_1[j], \tilde L_2, \tilde H_2)$, $H_{21}[i]=\mathrm{clamp}(H_1[j], \tilde L_2, \tilde H_2)$ (exact $\pm\infty$ limits when $a_1[j]=0$).
-- Identity: $(\mathrm{arange}(d), 1, 0, -\infty, +\infty)$.
-- Complexity (independent-channel / single-source routing): $O(d)$ state, $O(\log L)$ scan depth, $O(L d)$ scan work, zero ODE substeps.
+A hard-scan segment stores $(\pi,a,b,L,H)$. Each output channel applies an affine evidence map to source $\pi[i]$ and compares the incoming evidence with $L$ or $H$ according to its incoming commitment. To compose segments, compose the routes and affine maps, pull back the second thresholds through the first map, and clamp the first thresholds to that interval. The scan has $O(d)$ carried state, $O(Td)$ work and $O(\log T)$ parallel depth, with zero ODE substeps.
 
-### Verified Unit Guarantees ([test_transport_phase.py](../tests/test_transport_phase.py), 4/4 PASS)
+The diagonal two-pass scan computes evidence first, then retrieves the last threshold write. The scans agree in real arithmetic. Rounding near thresholds can change hard decisions. Endpoint commitment can change under subdivision. The optional interval rule checks both endpoints of each monotone constant-control interval, preserving hard commitment under subdivision with fixed controls and routing applied once. Hysteretic relays and persistent/transient hybrids have precedents. The open claim is whether this coupling and scan give an empirical advantage. [Relay](https://arxiv.org/abs/1505.03961) · [BMRU](https://arxiv.org/abs/2601.09495)
 
-- **`524,288` commitment checks** (`512` seqs × `L=128` × `8` ch; `256` bijective perms + `256` arbitrary single-source maps): **`0` disagreements**, max continuous error **`3.331e-16`**.
-- **FP64 affine matrix scan** (`L ∈ {1,2,7,17,32}`): `< 1e-12` vs serial reference.
-- **`a = 0` exact `±∞` pullback:** zero NaNs, `< 1e-14`.
-- **Subdivision caveat (tested explicitly):** continuous evidence `(a, b)` is exact under constant-control subdivision (`< 1e-15`), **but** discrete-endpoint hysteresis `m_t` can differ when an interval starts below $\theta^-$ and ends in $[\theta^-, \theta^+)$ (`e_0=-0.6, u=0.5, λ=1.0, Δt=0.6, θ^±=±0.3, m_0=+1`: single-step gives `m=+1`, two half-steps cross `e_mid=-0.3149 < -0.3` and commit `m=-1`).
-- **Soft-to-hard convergence:** `tau=1e-2 → 1e-4` drops max diff `0.177 → 0.0030`; un-clamped `tau=1e-5` yields `e_diff=0.0, m_diff=0.0`.
-- **Causality, right-padding, finite gradients:** verified across all 4 TPM ablation modes, `MinMaxRNCLayer`, and `DeltaProductLayer`.
+## P1.9 confirmation
 
----
+The archive contains 360 runs across 12 seeds and six synthetic tasks. The five-task mean excludes role swap. [Raw results](../results/raw/block_ptd_p19_confirm.json) · [Statistics](../results/raw/block_ptd_p19_summary.json)
 
-## 2. Verified P1.9 Benchmark Results (Local CPU, `d=16, VOCAB=16`)
+| Model | Five-task OOD | Six-task OOD | Combined ×32 |
+|---|---:|---:|---:|
+| Dual-State PTD | **88.55%** | **83.51%** | **77.3%** |
+| GRU | 87.30% | 80.94% | 72.7% |
+| DeltaProduct proxy (superseded) | 85.71% | 81.50% | 51.6% |
+| MinMax-inspired proxy | 80.82% | 75.82% | 69.0% |
+| BMRU proxy | 75.54% | 72.35% | 52.3% |
 
-All models share `MatchedWrapperLM`, 240-step cosine LR (`lr=0.015`, `batch=32`, clip `1.0`), matched `tau` annealing (`0.60 → 0.12`), `cw=1` on `long_dwell_discrete` and `unseen_clock_dwell` (no conv shortcut), and exact own-generated `[ANS, EOS]` suffix evaluation. Baselines (`bmru_mul_dt`, `cmru_mul_dt`, `nfsm_4`, `minmax_rnc`, `deltaproduct`) are self-contained inspired re-implementations, not official third-party checkpoints.
+Diagonal PTD had **0/60** non-swap task-seed scores below 60% and lost **1.7 percentage points** from combined ×1 to ×32. The archived GRU comparison was inconclusive (+1.25 pp, 95% CI [−3.15, +5.66]). The key-axis error invalidated the P1.9 DeltaProduct comparison. P1.9's data seeds also limit verification of pairing. [Audit notes](experiments_history.md#p19-audit)
 
-### Fresh Disjoint Confirmation (`n = 12`, seeds `201..212`, `360` runs)
+## P2 on TACC
 
-Raw data: [block_ptd_p19_confirm.json](../results/raw/block_ptd_p19_confirm.json), [block_ptd_p19_summary.json](../results/raw/block_ptd_p19_summary.json).
+P2-B uses TACC CPU to repeat all seven arms at seeds 301–320 with identical training and held-out tensors within each seed and task. The original five-task macro OOD remains the primary endpoint. Longer sequences, paired agreement/conflict cues under two clock settings, and single-thread latency and peak process RSS are secondary diagnostics. The parameter counts distinguish allocation from tensors connected to the loss. [CPU pilot](../scripts/p2_seed42_cpu.sbatch) · [P2-B batch](../scripts/p2_paired_cpu.sbatch)
 
-| Model | Params (`cw4`) | State (`L=768`) | `5-task` Macro-OOD | `6-task` Macro-OOD | `combined x32` (drop from `x1`) | Non-swap `<60%` |
-|---|---:|---:|---:|---:|---:|---:|
-| **`tpm_no_transport`** (hard 5-tuple, gap `+0.24 pp`) | `3,442` | `80` (`O(d)`) | **`88.55% ± 4.79%`** | **`83.51% ± 3.75%`** | **`77.3%`** (`−1.7 pp`) | **`0/60 (0.0%)`** |
-| `gru` | `3,474` | `58` | `87.30% ± 4.77%` | `80.94% ± 4.04%` | `72.7%` (`−2.5 pp`) | `1/60` |
-| `deltaproduct` | `3,282` | `112` (`O(d_s^2)`) | `85.71% ± 6.61%` | `81.50% ± 5.65%` | `51.6%` (`−34.4 pp`) | `2/60` |
-| `minmax_rnc` | `3,444` | `64` | `80.82% ± 2.18%` | `75.82% ± 1.85%` | `69.0%` (`−6.6 pp`) | `0/60` |
-| `bmru_mul_dt` | `3,424` | `64` | `75.54% ± 4.10%` | `72.35% ± 3.80%` | `52.3%` (`−21.1 pp`) | `5/60` |
+| Stage | Runner mode | What to verify |
+|---|---|---|
+| A | ablate | Isolate diagonal commitment, persistent evidence and hysteresis with matched data and allocated parameters. Confirm effects across paired seeds with Holm correction. |
+| B | ablate, scan, cpu_profile | Repeat 20 fresh paired seeds, run held-out stress tests, and compare both scans and resource costs. |
+| C | P2-C CPU pilot | Compare four matched matrix controls and corrected DeltaProduct on selective revision. Earlier learned transport work is archived. |
+| D | P2-D CPU comparison | Compare matched retention and commitment mechanisms under memory interference. |
+| E | collective reasoning | Test propagation after invalidating a premise, with independently supported conclusions as preservation controls. |
 
-Per-task fresh `n = 12` means (`tpm_no_transport`): `role_swap_evidence 58.3%`, `long_dwell_discrete 85.1%` (`dwell_12=94.3%, dwell_24=95.6%, dwell_48=77.8%`), `unseen_clock_dwell 93.3%` (`92.4–94.1%` across all clock rates, `10/12 ≥ 90%`), `combined_evidence 79.1%` (#1), `role_binding 95.9%` (#1, `11/12 ≥ 90%`), `overwrite_conflict 89.5%` (#1).
+Local verification passed 19 tests. At 4,096 steps both scans had zero FP32 commitment disagreements against the FP64 reference. Direct BF16 produced 303 five-tuple and 350 two-pass disagreements. [Runner](../scripts/ptd_p2.py) · [Tests](../tests)
 
-**Paired Holm-adjusted tests (`tpm_no_transport - other`, `n = 12`):**
-- **5-task:** `bmru_mul_dt +13.01 pp [9.85, 16.18]` (`p_t=0.00001`, `p_sf=0.00195`), `minmax_rnc +7.74 pp [4.32, 11.15]` (`p_t=0.00124`, `p_sf=0.00439`), `deltaproduct +2.84 pp [−2.62, 8.31]` (`p_t=0.553`), `gru +1.25 pp [−3.15, 5.66]` (`p_t=0.553`).
-- **6-task:** `bmru_mul_dt +11.16 pp [8.15, 14.18]` (`p_t=0.00002`, `p_sf=0.00195`), `minmax_rnc +7.69 pp [5.10, 10.28]` (`p_t=0.00013`, `p_sf=0.00293`), `gru +2.57 pp [−1.03, 6.18]` (`p_t=0.288`), `deltaproduct +2.01 pp [−2.22, 6.24]` (`p_t=0.318`).
+TACC P2-A seed 42 completed 35 matched CPU fits for about **0.054 SU**. Five-task OOD was **85.81%** for PTD, **86.57%** without commitment, and **94.90%** for the corrected DeltaProduct proxy. DeltaProduct led four tasks. On overwrite, the evidence-free PTD scored **95.57%** versus **91.15%** for DeltaProduct. The post hoc per-task PTD oracle reached **92.09%**. [Paired results](../results/raw/p2_tacc_seed42_3698110_summary.json)
 
-### P1.9 Pilot Reference (`n = 5`, seeds `42..46`, `345` runs)
+### P2-B results
 
-Raw data: [block_ptd_p19_runs.json](../results/raw/block_ptd_p19_runs.json).  
-`tpm_no_transport` ranked #1 (`91.03%` 5-task / `84.54%` 6-task), beating `gru` (`89.46%`), `deltaproduct` (`89.14%`), `minmax_rnc` (`80.56%`), `tpm_no_commit` (`80.13%`), `tpm_full` (`77.42%`), `ptd_q4_adapt_mul_dt` (`77.06%`), `bmru_mul_dt` (`75.08%`), `nfsm_4` (`72.96%`), `tpm_no_evidence` (`70.09%`), and `cmru_mul_dt` (`65.98%`). Removing `evidence` dropped 5-task by `−20.94 pp` (Holm `p_t=0.00984`).
+Job `3698159` completed 700 fits and 17 scan and resource diagnostics in 18m 37s for approximately 0.044 CPU SU. DeltaProduct scored **94.49%** versus **87.57%** for diagonal PTD and won 19 of 20 pairs. Its lead was **6.91 pp** (paired 95% CI 4.97–8.86, Holm-adjusted sign-flip $p=0.000092$). The diagonal post hoc task oracle reached **88.92%**. Removing evidence cost 25.21 pp and removing hysteresis cost 6.35 pp. The independent commitment effect was inconclusive (+1.00 pp, CI −0.90 to +2.91). [Paired summary](../results/raw/p2b_tacc_cpu_3698159/summary.json)
 
-### Warmed Laptop CPU Profile (`B = 4, d = 16, cw = 4`)
+On 768-slot dwell sequences, DeltaProduct scored 86.51% against PTD's 54.17%. For overwrite at gap 128, evidence-free PTD led 68.18% to 59.06%. With a final contradictory duration above the write threshold, full PTD and DeltaProduct scored 14.79% and 11.35%. These cue durations were outside training, so this probe measures transfer of the clock-dependent revision rule. The dominant macro result ends diagonal tuning as the primary research direction.
 
-Raw data: [block_ptd_p19_profile.json](../results/raw/block_ptd_p19_profile.json).
+At batch 4 and length 768, PTD, DeltaProduct and GRU had 3,442, 3,282 and 3,474 connected parameters, with carried state sizes of 80, 112 and 58 values per sequence. Their standalone FP32 CPU forwards took 4.19, 20.81 and 13.39 ms, respectively. Training peak process RSS was 353, 373 and 351 MiB. The two-pass scan was 6.4× faster than the five-tuple scan at length 4,096 with zero FP32 commitment mismatches against serial FP64. Direct BF16 produced 350 and 303 mismatches, respectively. These timings describe the local PyTorch implementations. [Raw diagnostics](../results/raw/p2b_tacc_cpu_3698159/diagnostics)
 
-| Variant | Prefill `L=64 / 256 / 768` (ms) | Train step `L=64 / 256 / 768` (ms) |
-|---|---:|---:|
-| **`tpm_diag_hard`** (`tpm_no_transport`) | `13.79 / 15.48 /` **`29.40`** | eval-only |
-| **`tpm_diag_soft`** (`tpm_no_transport`) | **`3.47 / 11.68 / 24.47`** | `22.09 / 65.56 /` **`33.16`**\* |
-| `tpm_full_hard` / `tpm_full_soft` | `16.29–47.80` / `10.20–109.16` | eval-only / `43.13–444.06` |
-| `bmru_mul_dt` / `cmru_mul_dt` | `4.57–13.15` / `3.56–12.87` | `18.12–25.89`\* / `15.93–47.88` |
-| `nfsm_4_hard` | `5.11 / 7.15 / 18.24` | eval-only |
-| `minmax_rnc` | `11.12 / 20.35 / 48.56` | `36.32 / 82.50 / 103.90`\* |
-| `deltaproduct` | `11.03 / 24.10 / 91.55` | `43.09 / 99.00 / 233.46`\* |
-| `gru` | `6.25 / 16.41 / 48.78` | `34.91 / 100.50 / 271.39`\* |
+The full raw archive is on Lonestar6 at `$WORK/sakshi/p2b-e71af2bfd1bd/results/p2/paired_3698159.tar.gz` (SHA-256 `88fc9ce15ebecf5b99957ab798f8d25d5a56bc48af77f52783560f6d15c6d4a7`).
 
-*\*5-run warmed median after an initial transient `1198.29 ms` OS/GC spike on `tpm_diag_soft L=768` (samples `[31.5, 33.2, 33.5, 35.0, 31.1] ms`). Original measurement preserved in raw JSON.*
+## Matrix phase memory audit
 
-At `L=768`, `tpm_no_transport` trains **`8.2×` faster than `gru`**, **`7.0×` faster than `deltaproduct`**, and **`3.1×` faster than `minmax_rnc`**.
+Let $E_t=A_tE_{t-1}+B_t$, with token-conditioned $A_t,B_t$ independent of commitment. In chronological order, the two-segment summary is $(A_2A_1,A_2B_1+B_2)$. Both parenthesizations of three segments give $(A_3A_2A_1,A_3A_2B_1+A_3B_2+B_3)$, so evidence admits an associative scan. Fixed association scores, such as $u_i^\top E_t v_i$, can then drive independent commitment coordinates. Their scan composes set/reset/hold by keeping the rightmost write or the initial commitment if there is no write. Token-conditioned write masks can revise selected coordinates while preserving the others. This proof covers commitment used in the readout, with affine controls fixed before scanning. Feedback from commitment into the affine update requires a separate closure proof.
 
----
+For $A_i=I+U_iV_i^\top$, the product correction has column space contained in the span of the $U_i$. Its rank can grow to $\min(d,rT)$, as shown by updates on disjoint coordinate subspaces. Therefore a fixed rank-$r$ segment representation is generally insufficient. For square $d\times d$ state, a work-efficient dense scan uses $O(Td^3)$ work and $O(Td^2)$ storage. Fixed blocks of width $b$ give $O(Tbd^2)$ work for dense value columns and retain mixing inside each block. A contraction $\|A_t\|_2\le\rho<1$ with $\|B_t\|_F\le M$ gives $\|E_t\|_F\le\rho^t\|E_0\|_F+M/(1-\rho)$.
 
-## 3. Open Caveats & Authorized P2 GPU Plan (30–50 A100 Hours)
+Fast weights already supply matrix associations and selective correction. DeltaNet and DeltaProduct supply parallel rank-structured updates. BMRU and MinMax cascades supply persistent, scan-compatible state, and synaptic consolidation supplies precedent for combining memory timescales. The open hypothesis is whether **address-specific hysteretic commitment** improves selective revision under contradictory evidence at matched continuous-state, parameter and compute budgets. A matched matrix evidence-only model and a memoryless threshold control are decisive comparisons. [Fast weights](https://proceedings.mlr.press/v139/schlag21a.html) · [DeltaNet](https://proceedings.neurips.cc/paper_files/paper/2024/hash/d13a3eae72366e61dfdc7eea82eeb685-Abstract-Conference.html) · [DeltaProduct](https://arxiv.org/html/2502.10297v7) · [BMRU](https://arxiv.org/abs/2601.09495) · [Synaptic consolidation](https://www.nature.com/articles/nn.4401)
 
-**Open caveats to resolve in P2:**
-1. Learned transport (`tpm_full`, `tpm_full_ste`) never activated on `SWAP` tokens (`swap_non_id_frac = 0.00`).
-2. Pilot `tpm_no_commit` still had routing enabled (`+31.3 pp` clock soft-hard gap), so the independent diagonal contribution of commitment & hysteresis must be isolated cleanly.
-3. Discrete-endpoint commitment is not universally subdivision-consistent (unlike continuous evidence).
-4. CPU speedups require independent GPU verification against optimized CUDA/Triton `GRU`, `DeltaProduct`, `Mamba`, and `Transformer` baselines.
-5. Deeper priority audit needed against Schmitt-trigger / Preisach / two-timescale SSM literature (targeted search confirmed `BMRU arXiv:2601.09495`, `MinMax RNC`, and `DeltaProduct` are distinct; no exact 5-tuple dual-state equivalent found).
+## P2-C selective revision
 
-| Priority | Experiment |
-|---|---|
-| **P2-A** | Matched diagonal (`P_t = I`) ablations: without commitment, without continuous evidence, and without hysteresis ($\theta^- = \theta^+$) |
-| **P2-B** | Compare exact 5-tuple scan vs equivalent two-pass affine-plus-hysteresis scan (GPU kernel speed & precision) |
-| **P2-C** | 4–8 role transport, multiple queries, and unfinished evidence (closing the swap-parity flag shortcut) |
-| **P2-D** | Real-world irregular time-series benchmarks |
-| **P2-E** | Scale Dual-State Phase Memory to `100K`, `500K`, and `1M` parameters |
-| **P2-F** | Optimized GPU comparisons vs `GRU`, `DeltaProduct`, `Mamba`, and `Transformers` |
+The symbolic replay reproduced all 3,840 P2-B rumor labels from the raw tapes. P2-C trains on short and reliable packets with overlapping token counts. Held-out clock pairs have identical tokens and different cumulative durations. A separate parser verifies generated labels. Final queries measure preservation of unrelated associations alongside revision, misinformation, and delayed reversals.
 
-Use [p19_gpu.sbatch](../scripts/p19_gpu.sbatch) as the Slurm launch template.
+Each address indexes a row of continuous evidence. Within a row the learned projector $P=kk^\top$ supplies feature mixing. The exact flow under fixed controls is $A(\Delta)=e^{-\lambda_0\Delta}(I-P)+e^{-\lambda_1\Delta}P$ and $B(\Delta)=(I-A(\Delta))u$. Since $P^2=P$ and $P(I-P)=0$, two intervals compose to the flow at their summed duration. A second scan applies fixed or adaptive relay writes only at addressed observations. This gives exact affine subdivision and exact scan composition in real arithmetic. The hard relay samples thresholds at token endpoints. [Model](../src/sakshi/block_ptd/associative_phase.py) · [Tasks](../src/sakshi/block_ptd/revision_tasks.py)
+
+The five CPU arms are evidence-only, memoryless threshold, fixed hysteresis, adaptive hysteresis, and corrected DeltaProduct. Matrix arms share initialization, address structure and allocated parameter counts. Targets are 85% contradictory-evidence accuracy, 5 pp selective-revision gain over matrix evidence, 95% unrelated retention, competitive macro accuracy against DeltaProduct, and serial/parallel agreement. Addressing is explicit in this pilot. Collective propagation stays a separate hypothesis. [Pilot](../scripts/p2c_cpu.sbatch)
+
+The first three-seed pilot reached 100% on contradictory clock pairs and basic selective revision with matrix evidence alone. Fixed and adaptive hysteresis scored 97.01% and 86.46% on basic selective revision. Adaptive hysteresis' soft score was 100%, exposing a train–deployment gap. Repeated weak rumors reduced evidence-only retention to 65.21% on that split. The follow-up tests interleaved rumors on fresh seeds and compares soft and hard-forward training with the same data and parameter budget. [First pilot results](../results/raw/p2c_tacc_cpu_3698250/summary.json)
+
+The follow-up trained on short rumor sequences and held out longer interleaved rumors. Across three fresh seeds, evidence-only and hard-forward adaptive hysteresis both reached **100%** on contradictory revision, selective revision, and unrelated retention. Corrected DeltaProduct reached **41.02%** on interleaved revision and **69.30%** macro. This comparison combines explicit address routing, a continuous-time update, and different write rules. It cannot isolate the source of the DeltaProduct gap. The matched relay comparison yielded **0 pp** improvement, so the proposed advancement criterion remains open. A discriminating follow-up would ask whether commitment survives interference after continuous evidence has decayed while giving continuous controls the same state budget. [Pressure pilot results](../results/raw/p2c_tacc_cpu_3698262/summary.json)
+
+CPU jobs `3698250` and `3698262` completed 36 fits. The symbolic verification and FP64 serial checks passed in both. Full checkpoints and logs remain under `$WORK/sakshi/p2c-ebcce1053193/results/p2c/` and `$WORK/sakshi/p2c-pressure-f7fb1ddb8568/results/p2c/` respectively. Neither job allocated GPUs.
+
+## P2-D interference and consolidation
+
+All six controls use the same public address distributions, slot routing, elapsed-time inputs, encoder, and readout. Each has 2,226 trainable parameters and 128 FP32 carried bytes across four slots. The commitment arrays occupy ordinary FP32 storage in this comparison. DeltaProduct performs two ordered delta updates per addressed slot. The continuous controls include two independently evolving banks and learned featurewise retention rates. Interference arrives as public observations and competing writes. [Matched models](../src/sakshi/block_ptd/consolidation_memory.py)
+
+Six held-out tasks cover increasing same-slot writes, competing chronological evidence, address load, repeated reversals, ambiguous observations with later clean anchors, and delayed revision. Each task has three levels. The solver replays durations and intersects raw address supports to verify every label. The primary endpoint averages task scores with equal weights across levels. Each confirmation seed is paired across data, allocation, and optimization. Address load is the number of logical associations competing for four shared slots. [Tasks](../src/sakshi/block_ptd/interference_tasks.py) · [CPU runner](../scripts/p2d_cpu.sbatch)
+
+The 12-seed confirmation ranked learned retention first (92.34% macro), followed by matrix evidence (92.26%), two continuous banks (92.02%), binary commitment (91.86%), addressed DeltaProduct (91.30%), and adaptive hysteresis (90.93%). No phase-versus-control contrast survived Holm correction. Adaptive hysteresis scored 98.42% on revision at nine reversals, while learned retention preserved 84.80% of protected associations at the longest delay versus 75.37% for adaptive hysteresis. At the highest conflicting-evidence load, addressed DeltaProduct led the actual revision queries at 64.58%; unrelated queries scored 100% across arms. [Pilot](../results/raw/p2d_tacc_cpu_3698286/summary.json) · [Confirmation](../results/raw/p2d_tacc_cpu_3698293/summary.json)
+
+A replay of the 72 frozen checkpoints varied rumor count and final packet cadence while holding the terminal duration matched. With zero rumors and four observations, all six arms scored 100% on revision. With zero rumors and an unseen cadence, the best scores were 63.02% at two observations and 53.99% at eight. With nine rumors and four observations, scores fell to 65.54–72.57%. Both clock transfer and rumor accumulation remain failure modes. The CPU jobs were `3698286`, `3698293`, and `3698304`. Checkpoint archives remain under `$WORK/sakshi/p2d-f45a3f5c86fb/results/p2d/`. [Frozen-checkpoint replay](../results/raw/p2d_tacc_cpu_3698293/factor_conflict_3698304.json)
+
+P2-E should use learned continuous retention as the reference and collective hysteresis as an ablation. Start with dependency chains and branching graphs that have independent alternative supports. Score consequential revisions, preservation of independently supported beliefs, and consistency after propagation. Start with verified source revisions so clock transfer cannot mask the propagation comparison.
+
+## P2-E1 coupled reasoning
+
+The first test uses shuffled, signed chains. All six arms receive the same established beliefs, explicit predecessor edges, and one verified premise change. Updates are local to each node and its predecessor. Train at depths 2–6 and evaluate at 4, 8, 16, 32 and 64 with the same per-node state, parameter count and update-round budget. A separate single-thread profile compares propagation at an approximately matched CPU-time budget. [Task and symbolic oracle](../src/sakshi/block_ptd/collective_tasks.py) · [Processors](../src/sakshi/block_ptd/collective_phase.py)
+
+The cubic arm uses $\dot z=-\lambda z^3+\alpha z+h$ per feature, with $h$ formed by a bounded learned linear message along the signed edge and a local drive. Its matched monostable control flips the sign of $\alpha$. At fixed incoming state, the old well disappears when the opposing field exceeds $2\alpha^{3/2}/\sqrt{27\lambda}$. The causal test blocks that crossing at a single mid-chain node and compares an equal-magnitude field shift in the opposite direction. Directed chains keep the focal input identical across interventions. Their acyclic Jacobian separates into node blocks, so this test can establish propagation through local folds. Network-level instability with feedback is a later test. [CPU runner](../scripts/p2e_cpu.sbatch)
+
+On eight fresh paired seeds, mean revision accuracy across depths 8–64 was 63.93% for collective PTD, 54.56% for the sign-flipped monostable arm, 95.94% for the local DeltaProduct arm, and 100% each for learned retention, recurrent GNN, and edge-masked looped Transformer. The collective–monostable difference was +9.38 pp (95% CI −1.91 to +20.66). The three strongest baselines also reached 100% at depth 32 in the single-checkpoint matched-time profile at approximately 61 ms, compared with 41.41% for the cubic arm. [Pilot](../results/raw/p2e1_tacc_cpu_3698320/summary.json) · [Confirmation](../results/raw/p2e1_tacc_cpu_3698325/summary.json) · [Matched-time profile](../results/raw/p2e1_tacc_cpu_3698325/profile.json)
+
+Frozen cubic checkpoints reached 99.66% at depth 64 after 2,056 rounds versus 46.48% after 264 rounds on the same replay subset. Learned retention was already at 100% after 264 rounds. The short-warmup cubic readout recovered 29.38% of old beliefs at depth 64, so the original intervention starts before the model has established a correct prior. The equilibrated-prior diagnostic addresses that limitation. [Horizon replay](../results/raw/p2e1_tacc_cpu_3698325/horizon_3698328.json)
+
+With the old state equilibrated, the cubic arm decoded every old belief correctly. At depth 32 after 1,032 rounds, descendant revision was **75.12%** normally, **0%** under focal fold blocking, and **75.15%** with the equal-magnitude sham. The block reduced accuracy in every confirmation seed (paired 95% CI for the change −89.82 to −60.43 pp, Holm-adjusted sign-flip $p=0.015625$). At depth 64 with the same established-prior protocol, cubic revision reached 77.28% after 2,056 rounds while retaining 100% of unaffected beliefs. Continuous retention reached 100% revision and preservation at 264 rounds. This establishes a causal role for the local fold within the cubic model and a clear efficiency gap on signed-chain propagation. [Equilibrated-prior replay](../results/raw/p2e1_tacc_cpu_3698325/equilibrated_3698344.json)
+
+P2-E1 CPU jobs `3698320`, `3698325`, `3698328`, and `3698344` used approximately 0.143 SU and zero GPU hours. The training checkpoints are archived under `$WORK/sakshi/p2e1-58143e417590/results/p2e/`. P2-E2 can use the continuous retention model as its performance reference and the cubic model as a mechanistic comparison, with graph feedback tested separately from signed chains.
+
+## P2-E2/E3 proof support
+
+The compact DAG evaluation represents positive and negative support as independent bits. Predecessors can provide either bit, and a signed edge can swap them. Merging preserves any remaining proof; a contradiction contains both bits. The least fixed point from the current premises supplies labels without seeding stale support. The same six processors receive the graphs, established proofs, and verified premise changes. Metrics separate revision, retained redundant support, unrelated beliefs, and resolution of contradictions. [Task and oracle](../src/sakshi/block_ptd/support_tasks.py)
+
+At depth 16 across three paired seeds, cubic PTD reached 63.29% exact belief states on branching/merging and 47.94% on retraction. Learned retention reached 100% and 98.44%, the recurrent GNN reached 100% on both, and the looped Transformer reached 100% and 99.97%. All arms carried 32 bytes per node with 474 active parameters. [Support results](../results/raw/p2e23_tacc_cpu_3698388/summary.json)
+
+## P2-E4 feedback calibration
+
+For a ring with no self-edges, consider $\dot z_i=-a z_i-\ell z_i^3+k z_{i-1}$. At the origin the Jacobian is $-aI+kP$, where $P$ is the cyclic shift. Its eigenvalues are $-a+ke^{2\pi i j/n}$. At $k=a>0$ the leading eigenvalue crosses zero with slope one while all other modes remain stable and each diagonal derivative equals $-a$. On the invariant synchronous line the equation reduces to $\dot s=(k-a)s-\ell s^3$. The nonzero branch for $k>a$ is stable and verifies the supercritical pitchfork. Cutting the cycle leaves a triangular Jacobian with eigenvalues $-a$. The cyclic task comparison is a separate four-arm scalar-ring pilot with identical local cues, initial beliefs, parameters, and update budgets. [Calibration and pilot](../scripts/ptd_cyclic.py)
+
+At calibration $a=0.6$, cutting one feedback edge at $k=0.85$ drove retained magnitude from 0.5 to numerical zero. Cutting an edge in an independent ring left it at 0.5. All three trained cubic models occupied the supercritical regime ($k-a=0.0093$–$0.0413$). On the 24-node pulse task, their long-hold revision was 0% versus 35.98% for learned retention and 32.66% for the recurrent GNN. Starting from its learned equilibrium recovered 9.06% with the same pulse budget. A fourfold longer pulse reached 44.44% and reduced protected-state margin accuracy to 83.68%. This longer-pulse diagnostic changes the cubic model's input budget. [Calibration](../results/raw/p2e4_tacc_cpu_3698395/calibration.json) · [Paired ring results](../results/raw/p2e4_tacc_cpu_3698395/summary.json) · [Frozen replay](../results/raw/p2e4_tacc_cpu_3698395/equilibrium_replay.json)
+
+Keep PTD as a mechanistic research line. The tested feedback pitchfork supports collective memory while the matched pilots favor conventional recurrence as Sakshi's backbone. For recursive learning, use recurrent graph propagation for dependencies and continuous retention for sequence memory, with Witness evaluated independently. Jobs `3698388` and `3698395` used approximately 0.072 CPU SU and zero GPU hours.
+
+## P3 null-space PTD
+
+P2 is closed. For $M=(I-D)W$, solve $(I-M)x=Dv$ by directed strongly connected components. In a nonnegative substochastic graph, a closed ungrounded stochastic class has one free coordinate. Its right basis extends along dependent edges, and its left basis is supported on the source class. For authorized modes, revision uses $x^+=p^++H^+(L^+)^\top x^-$. An unlicensed free class uses the zero coordinate. This separates unsupported logical cycles from explicitly authorized persistent memory. Remaining dense work is local to transient or nonsimple components. [Directed solver](../src/sakshi/block_ptd/null_space.py)
+
+For fixed $A,b$, choose $L^\top H=I$, $AH=0$, and $L^\top A=0$. The flow $\dot x=-\lambda(Ax-b)+Hf(L^\top x)$ gives $\dot m=f(m)$ and $\dot r=-\lambda Ar$. Substochastic powers are bounded, so eigenvalue one of $M$ is semisimple and the residual lies in the decaying subspace. The one-row revision formula applies between invertible systems. Rank-changing updates re-solve the new directed components and project the old state into the new left coordinates. A closed directed ring has one free mode. Grounding one node removes it until release.
+
+Grounded inference, equilibrium networks, directed eigenprojections, and attractor manifolds have clear precedents. The open claim is whether learned grounding and directed rank-dependent transport locate useful memory modes and whether the cubic adds a measurable benefit there. [Harmonic inference](https://mlg.eng.cam.ac.uk/zoubin/papers/zglactive.pdf) · [Implicit GNNs](https://arxiv.org/abs/2009.06211) · [Forest consensus](https://arxiv.org/abs/1301.1848) · [Continuous attractors](https://arxiv.org/abs/2408.00109)
+
+P3-A uses the supplied graphs. The four ring arms share the original pulse duration, raw cue access, and scalar per-node state budget. The three constraint arms use the same learned grounding policy. Verified DAG roots and positive proof counts give a full-rank triangular system, so its three constraint arms reduce to the same computation. The registered phase contrast uses 24-node rings, 304 silent updates, and matched zero-mean componentwise state kicks with SD 0.24 every 12 updates. Its score equally weights margin-conditioned revision and protected retention. Standalone timings include the grounding and structured solve. [Models](../src/sakshi/block_ptd/null_phase.py) · [Benchmark](../scripts/ptd_p3.py)
+
+The audit matched 1,000 invertible row edits to full recomputation, recovered ring nullities 2→1→0, and reproduced the source-preservation example (nearest projection +0.3, directed transport −0.5). The 12-seed confirmation reached 100% exact branching and retraction with supplied proof constraints. Continuous and phase memory both reached 100% clean long-hold revision and retention. Under shared-mode disturbance the phase score was 99.06% versus 60.06% for continuous memory, a **+39.00 pp** paired gain (95% CI 37.10–40.90, exact sign-flip $p=0.000488$). With independent node disturbances at the same per-node SD, both reached 100% margin-conditioned revision, and the balanced-score advantage dropped to 2.12 pp. This supports phase-specific restoration of the free coordinate under coherent interference. [Confirmation](../results/raw/p3_tacc_cpu_3698462/summary.json) · [Noise replay](../results/raw/p3_tacc_cpu_3698462/noise_replay.json)
+
+P3-C starts with a sparse functional graph inferred from noisy transition sequences on permuted nodes. The router learns observation reliability by predicting later observations without edge-label supervision. Hard routing exposes the inferred free cycles to a linear-work directed solver. Known graph and correlation controls check structural identifiability. The known one-predecessor family and the dense score construction limit this initial test's scope. [Routing experiment](../scripts/ptd_p3_routing.py)
+
+At 24 nodes per ring and 48 observed probes, the learned router recovered 99.56% of edges, 89.58% of complete component partitions, 94.79% revision, and 96.88% protected retention. With 24 probes it still recovered 88.25% of edges, while exact partitions and revision fell to 15.97% and 49.03%. A single wrong edge can change which source owns a memory mode. The learned reliability weighting approached the control with known noise rates. [Routing pilot](../results/raw/p3_routing_tacc_cpu_3698482)
+
+An exploratory replay imposed one predecessor and one successor per node using global assignment, a prior valid for these synthetic rings. At 24 probes it raised exact partitions to 58.68%, revision to 94.00%, and protected retention to 88.19%. At 48 probes all three reached 100% in the three-seed replay. This adds a dense global assignment to the routing cost. Jobs `3698459`, `3698462`, and `3698482` completed without GPUs. [Assignment replay](../results/raw/p3_routing_tacc_cpu_3698482/bijection_1051.json)

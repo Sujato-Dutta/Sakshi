@@ -29,7 +29,9 @@ def _sample_long_dwell_discrete(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Contiguous burst of `dwell_len` VAL_1 tokens vs scattered exact same count (max run <= 2)."""
     seqs, dts, qps, ys = [], [], [], []
-    min_neg_slots = dwell_len + (dwell_len // 2) + 2
+    if dwell_len < 3:
+        raise ValueError("Compared to negatives with runs of up to two, dwell_len must be >= 3")
+    min_neg_slots = 2 * dwell_len - 1
     n_slots = max(total_slots, min_neg_slots)
     for _ in range(batch):
         label = int(rng.integers(0, 2))
@@ -195,13 +197,13 @@ def _sample_combined_evidence(
         for _ev in range(2):
             role = int(rng.integers(0, 2))
             kind = str(rng.choice(["confirm", "rumor"], p=[0.48, 0.52]))
-            val = int(rng.integers(0, 2)) if kind == "confirm" else (1 - mem[role])
+            val = int(rng.integers(0, 2)) if kind == "confirm" else 0
             plan.append((role, kind, val))
 
         for role, kind, val in plan:
             g = int(rng.integers(1, max_gap + 1)) if gap_mult == 1 else int(rng.integers(max(1, max_gap // 2), max_gap + 1))
             add_gap(g)
-            val_tok = VAL_0 + val
+            val_tok = VAL_0 + (val if kind == "confirm" else 1 - mem[role])
             toks.append(ROLE_0 + role)
             dt_list.append(1.0)
             if kind == "confirm":
@@ -340,38 +342,51 @@ def eval_exact_suffix(
 ) -> float:
     """Exact own-generated 2-token suffix accuracy [answer, EOS]."""
     model.eval()
+    device = next(model.parameters()).device
     correct = 0
     total = len(x)
+    if total == 0 or chunk < 1:
+        raise ValueError("Evaluation needs examples and a positive chunk size")
     with torch.no_grad():
         for start in range(0, total, chunk):
-            xb = x[start : start + chunk]
-            dtb = dt[start : start + chunk]
-            qpb = qp[start : start + chunk]
-            yb = y[start : start + chunk]
-            rows = torch.arange(len(xb))
-            logits = model(xb, dt_scale=dtb, valid_mask=(xb != PAD), **eval_kw)
-            pred_ans = logits[rows, qpb].argmax(dim=-1)
+            xb = x[start : start + chunk].to(device)
+            dtb = dt[start : start + chunk].to(device)
+            qpb = qp[start : start + chunk].to(device)
+            yb = y[start : start + chunk].to(device)
+            rows = torch.arange(len(xb), device=device)
             x_own = xb.clone()
+            x_own[rows, qpb + 1] = PAD
+            logits = model(x_own, dt_scale=dtb, valid_mask=(x_own != PAD), **eval_kw)
+            pred_ans = logits[rows, qpb].argmax(dim=-1)
             x_own[rows, qpb + 1] = pred_ans
-            logits2 = model(x_own, dt_scale=dtb, valid_mask=(x_own != PAD), **eval_kw)
+            own_valid = xb != PAD
+            own_valid[rows, qpb + 1] = True
+            logits2 = model(x_own, dt_scale=dtb, valid_mask=own_valid, **eval_kw)
             pred_eos = logits2[rows, qpb + 1].argmax(dim=-1)
             correct += int(((pred_ans == yb[:, 0]) & (pred_eos == yb[:, 1])).sum().item())
     return correct / float(total)
 
 
 def _exact_sign_flip_pvalue(diffs: np.ndarray) -> float:
-    """Two-sided exact paired sign-flip randomization p-value."""
+    """Two-sided sign-flip p-value, exact through 16 pairs and seeded thereafter."""
     n = len(diffs)
     obs = abs(float(diffs.mean()))
     if obs == 0.0:
         return 1.0
+    exact = n <= 16
+    total = 1 << n if exact else 65_536
+    rng = np.random.default_rng(42)
     extreme = 0
-    total = 1 << n
-    for mask in range(total):
-        signs = np.array([1.0 if (mask & (1 << i)) else -1.0 for i in range(n)])
-        if abs(float((signs * diffs).mean())) >= obs - 1e-12:
-            extreme += 1
-    return extreme / float(total)
+    for start in range(0, total, 1024):
+        count = min(1024, total - start)
+        if exact:
+            indices = np.arange(start, start + count)[:, None]
+            bits = (indices >> np.arange(n)) & 1
+        else:
+            bits = rng.integers(0, 2, size=(count, n))
+        flipped = ((2 * bits - 1) * diffs).mean(axis=1)
+        extreme += int(np.count_nonzero(np.abs(flipped) >= obs - 1e-12))
+    return extreme / total if exact else (extreme + 1) / (total + 1)
 
 
 def _holm_adjust(pvals: dict[str, float]) -> dict[str, float]:
@@ -389,6 +404,8 @@ def _holm_adjust(pvals: dict[str, float]) -> dict[str, float]:
 def _paired_summary(ptd_vals: list[float], base_vals: list[float], target_pp: float = 0.03, m_family: int = 7) -> dict:
     a = np.asarray(ptd_vals, dtype=np.float64)
     b = np.asarray(base_vals, dtype=np.float64)
+    if a.ndim != 1 or a.shape != b.shape or not len(a) or not (np.isfinite(a).all() and np.isfinite(b).all()):
+        raise ValueError("Paired summaries require nonempty, finite vectors of the same shape")
     d = a - b
     n = len(d)
     mean_d = float(d.mean())
@@ -413,5 +430,6 @@ def _paired_summary(ptd_vals: list[float], base_vals: list[float], target_pp: fl
         "ci95_hi_pp": round((mean_d + t_crit * se) * 100.0, 2),
         "p_t_unadj": p_t,
         "p_sign_flip": _exact_sign_flip_pvalue(d),
+        "sign_flip_exact": n <= 16,
         "n_needed_80pct_power_3pp": n_power,
     }

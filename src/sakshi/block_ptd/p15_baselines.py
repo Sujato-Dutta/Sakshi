@@ -429,9 +429,17 @@ class MatchedWrapperLM(nn.Module):
         dt_scale: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
         return_diagnostics: bool = False,
+        return_state: bool = False,
         **mixer_kwargs,
-    ) -> torch.Tensor | tuple[torch.Tensor, dict]:
+    ):
         h = self.embedding(token_ids)
+        if return_state:
+            result = self.mixer(h, dt_scale=dt_scale, valid_mask=valid_mask, return_state=True,
+                                return_diagnostics=return_diagnostics, **mixer_kwargs)
+            if not isinstance(result, tuple) or len(result) != (3 if return_diagnostics else 2):
+                raise TypeError("Mixer does not implement the requested recurrent state interface")
+            output, *metadata = result
+            return self.head(self.final_norm(self.ffn(output))), *metadata
         if return_diagnostics:
             out = self.mixer(h, dt_scale=dt_scale, valid_mask=valid_mask, return_diagnostics=True, **mixer_kwargs)
             if isinstance(out, tuple):

@@ -139,8 +139,7 @@ class DeltaProductLayer(nn.Module):
         q = F.normalize(self.proj_q(z), dim=-1, eps=1e-6)
         g = torch.sigmoid(self.proj_g(z))
         dt = dt_scale.clamp_min(0.0) if dt_scale is not None else torch.ones_like(beta[..., :1])
-        # Compose n_householder updates per token into a single affine matrix map on S:
-        # S_t = A_t S_{t-1} + B_t where A_t = prod (I - beta_j k_j k_j^T)!
+        # Keep S in key-by-value orientation so each delta update acts on its key axis.
         eye = torch.eye(sd, device=x.device, dtype=x.dtype).view(1, 1, sd, sd)
         a_tok = eye.expand(batch, length, sd, sd).clone()
         b_tok = torch.zeros(batch, length, sd, sd, device=x.device, dtype=x.dtype)
@@ -149,7 +148,7 @@ class DeltaProductLayer(nn.Module):
             vj = v_all[:, :, j, :]
             bj = (beta[:, :, j] * dt.squeeze(-1).clamp_max(2.0) * 0.5).view(batch, length, 1, 1)
             hh = eye - bj * torch.einsum("bli,blj->blij", kj, kj)
-            add = bj * torch.einsum("bli,blj->blij", vj, kj)
+            add = bj * torch.einsum("bli,blj->blij", kj, vj)
             a_tok = torch.matmul(hh, a_tok)
             b_tok = torch.matmul(hh, b_tok) + add
         if valid_mask is not None:
@@ -157,15 +156,9 @@ class DeltaProductLayer(nn.Module):
             a_tok = torch.where(vm, a_tok, eye)
             b_tok = torch.where(vm, b_tok, torch.zeros_like(b_tok))
 
-        # Apply parallel scan column-by-column on the state vector s = S @ q (or full S in R^{sd x sd}!).
-        # Exact matrix affine scan via vectorized flattening over sd output dims:
-        # S_t = A_t S_{t-1} + B_t => each column c satisfies s_c(t) = A_t s_c(t-1) + B_t[:, :, :, c]!
-        s_init = torch.zeros(batch * sd, sd, device=x.device, dtype=x.dtype)
-        a_rep = a_tok.unsqueeze(1).expand(batch, sd, length, sd, sd).reshape(batch * sd, length, sd, sd)
-        # Permute b_tok (B, L, row, col) -> (B, col, L, row)
-        b_rep = b_tok.permute(0, 3, 1, 2).reshape(batch * sd, length, sd)
-        s_cols = _soft_scan_affine_mat(a_rep, b_rep, s_init).reshape(batch, sd, length, sd).permute(0, 2, 3, 1)  # (B, L, row, col)
-        read = torch.einsum("blrc,blc->blr", s_cols, q)
+        s_init = x.new_zeros(batch, sd, sd)
+        state = _soft_scan_affine_mat(a_tok, b_tok, s_init)
+        read = torch.einsum("blk,blkv->blv", q, state)
         if valid_mask is not None:
             read = torch.where(valid_mask.unsqueeze(-1), read, torch.zeros_like(read))
         y = x + self.out_proj(g * read)

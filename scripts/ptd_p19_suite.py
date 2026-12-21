@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from hashlib import blake2s
 import json
 import math
 import os
 from pathlib import Path
 import sys
+from tempfile import NamedTemporaryFile
 import time
 
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -326,7 +328,7 @@ def _sample_task(task: str, rng: np.random.Generator, batch: int):
 
 
 def _get_eval_splits(task: str, seed: int, eval_n: int):
-    task_off = abs(hash(task)) % 100000
+    task_off = _task_offset(task)
     base = seed * 10000 + task_off + 999
     if task == "role_swap_evidence":
         return {
@@ -397,6 +399,10 @@ def _eval_splits(model: nn.Module, splits: dict, kw: dict) -> tuple[dict[str, fl
     return out, id_acc, ood_mean
 
 
+def _task_offset(task: str) -> int:
+    return int.from_bytes(blake2s(task.encode(), digest_size=4).digest(), "little")
+
+
 def _worker(job: dict) -> dict:
     torch.set_num_threads(1)
     model_name = job["model"]
@@ -409,7 +415,7 @@ def _worker(job: dict) -> dict:
     cw = _task_conv_width(task)
 
     torch.manual_seed(seed)
-    task_off = abs(hash(task)) % 100000
+    task_off = _task_offset(task)
     tr_rng = np.random.default_rng(seed * 1000 + task_off)
     model, train_kw, eval_kw, uses_tau = build_p19_model(model_name, d_model=16, conv_width=cw)
     n_params = sum(p.numel() for p in model.parameters())
@@ -492,7 +498,16 @@ def _load_json(path: Path) -> list[dict]:
 
 
 def _save_json(path: Path, data) -> None:
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(data, stream, indent=2, allow_nan=False)
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    temporary.replace(path)
 
 
 def _run_jobs(jobs: list[dict], out_path: Path, workers: int, label: str) -> list[dict]:
@@ -645,7 +660,7 @@ def _compute_stats() -> None:
                     s_set = set(tmap[t].keys())
                     common_seeds = s_set if common_seeds is None else (common_seeds & s_set)
             macro_vals = {}
-            if common_seeds:
+            if common_seeds and len(tmap) == len(tasks):
                 for s in sorted(common_seeds):
                     macro_vals[s] = float(np.mean([tmap[t][s] for t in tasks]))
                 macro_seeds[m] = macro_vals
@@ -725,17 +740,28 @@ def _compute_stats() -> None:
             continue
         print(f"\n=== {title} ===", flush=True)
         for m, d in sorted(grp["table"].items(), key=lambda kv: -(kv[1]["macro_ood_mean"] or 0)):
-            print(f"  {m:20s}: macro={d['macro_ood_mean']*100:5.2f}%±{d['macro_ood_sd']*100:4.2f}%  gap={d['soft_hard_gap_mean']}  tasks={ {k: round(v*100,1) for k,v in d['task_means'].items()} }")
+            if d["macro_ood_mean"] is not None:
+                print(f"  {m:20s}: macro={d['macro_ood_mean']*100:5.2f}%±{d['macro_ood_sd']*100:4.2f}%  gap={d['soft_hard_gap_mean']}  tasks={ {k: round(v*100,1) for k,v in d['task_means'].items()} }")
         print(f"--- Paired ({ref}) ---")
         for p in sorted(grp.get(ref, []), key=lambda x: -x["mean_diff_pp"]):
             print(f"  {p['comparison']:36s}: diff={p['mean_diff_pp']:+6.2f}pp  CI=[{p['ci95_lo_pp']:+6.2f},{p['ci95_hi_pp']:+6.2f}]  p_t_holm={p.get('p_t_holm')}  p_sf_holm={p.get('p_sf_holm')}  n*={p['n_needed_80pct_power_3pp']}")
 
 
 def main() -> None:
+    global RUNS_PATH, CONFIRM_PATH, PROFILE_PATH, SUMMARY_PATH
     ap = argparse.ArgumentParser()
     ap.add_argument("--section", default="all", choices=["probe", "ablate", "bench", "parity", "swap_diag", "confirm", "profile", "stats", "all"])
     ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--output-dir", type=Path, default=ROOT / "results" / "p19_reruns")
     args = ap.parse_args()
+    out = args.output_dir.resolve()
+    if args.workers < 1 or out.is_relative_to(RAW_DIR.resolve()):
+        ap.error("Use positive workers and an output directory outside the immutable P1.9 archive")
+    SUMMARY_PATH = args.output_dir / SUMMARY_PATH.name
+    if args.section != "stats":
+        RUNS_PATH = args.output_dir / RUNS_PATH.name
+        CONFIRM_PATH = args.output_dir / CONFIRM_PATH.name
+        PROFILE_PATH = args.output_dir / PROFILE_PATH.name
 
     pilot_seeds = [42, 43, 44, 45, 46]
     confirm_seeds = list(range(201, 213))  # 12 disjoint fresh seeds!
@@ -776,7 +802,7 @@ def main() -> None:
             for m in ["tpm_full_ste", "tpm_full", "tpm_no_transport", "deltaproduct", "gru"]
             for s in [42, 43, 44]
         ]
-        _run_jobs(jobs, RAW_DIR / "block_ptd_p19_swap_diag.json", args.workers, "swap_diag")
+        _run_jobs(jobs, args.output_dir / "block_ptd_p19_swap_diag.json", args.workers, "swap_diag")
         return
 
     if args.section in ("confirm", "all"):

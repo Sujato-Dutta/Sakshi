@@ -10,3 +10,10 @@ logs/
 results/checkpoints/
 *.tar.gz
 *.zip
+.env
+pytest-cache-files-*/
+results/p19_reruns/
+results/p2/
+slurm-*.out
+tacc setup.md
+results/
