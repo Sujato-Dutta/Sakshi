@@ -10,11 +10,28 @@ NULL_ARMS = ("equilibrium", "continuous", "null_phase", "recurrent_gnn")
 CLOCK = .10
 
 
-def cubic_flow(x, alpha, duration):
-    """Exact flow of dx/dt = alpha (x - x^3) at fixed constraints."""
-    decay = torch.exp(-2. * alpha * duration)
-    safe = torch.finfo(x.dtype).tiny
-    return x / torch.sqrt((decay + (1. - decay) * x.square()).clamp_min(safe))
+def cubic_flow(x, alpha, duration, *, beta=None):
+    """Unforced cubic flow with fixed coefficients, alpha >= 0 and beta >= 0.
+
+    The default beta = alpha fixes the normalized memory wells at +/-1.
+    """
+    alpha = torch.as_tensor(alpha, dtype=x.dtype, device=x.device)
+    log_decay = -2. * alpha * duration
+    decay = log_decay.exp()
+    growth = -log_decay.expm1()
+    if beta is not None:
+        positive = alpha != 0.
+        divisor = torch.where(positive, alpha, 1.)
+        growth = beta * torch.where(positive, growth / divisor, 2. * duration)
+    denominator = (decay + growth * x.square()).clamp_min(torch.finfo(x.dtype).tiny)
+    return x * denominator.rsqrt()
+
+
+def piecewise_flow(x, alpha, duration, *, amplitude=1.):
+    """Restore within the signed basin with the cubic's local contraction."""
+    alpha = torch.as_tensor(alpha, dtype=x.dtype, device=x.device)
+    move = -(-2. * alpha * duration).expm1()
+    return x + move * (amplitude * x.sign() - x)
 
 
 class RingNullMemory(nn.Module):
@@ -28,7 +45,7 @@ class RingNullMemory(nn.Module):
 
     def __init__(self, arm):
         super().__init__()
-        if arm not in NULL_ARMS:
+        if arm not in (*NULL_ARMS, "piecewise"):
             raise ValueError(arm)
         self.arm = arm
         initial = (0., 0., 0., 0.) if arm == "recurrent_gnn" else (1.4, 0., 0., .35)
@@ -48,8 +65,9 @@ class RingNullMemory(nn.Module):
         return gate, value
 
     def _hold(self, state, duration):
-        if self.arm == "null_phase":
-            return cubic_flow(state, .08 + .6 * self.cells[-1].sigmoid(), CLOCK * duration)
+        if self.arm in ("null_phase", "piecewise"):
+            flow = cubic_flow if self.arm == "null_phase" else piecewise_flow
+            return flow(state, .08 + .6 * self.cells[-1].sigmoid(), CLOCK * duration)
         if self.arm == "continuous":
             # Zero damping is available, so the control can keep exact line memory.
             damping = .08 * self.cells[-1].relu()
